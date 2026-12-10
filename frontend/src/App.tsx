@@ -46,6 +46,7 @@ import { capture, main as mainModels, storage } from '../wailsjs/go/models';
 import {
   ScreenRecorder,
   VideoFormat,
+  VideoQuality,
   RecorderState,
   CropRect,
   isFormatSupported,
@@ -97,6 +98,7 @@ export default function App() {
   const [recordArea, setRecordArea] = useState<'full' | 'region'>('full');
   const [selectingStream, setSelectingStream] = useState<MediaStream | null>(null);
   const [videoFormat, setVideoFormat] = useState<VideoFormat>('mp4');
+  const [videoQuality, setVideoQuality] = useState<VideoQuality>('high');
   const [fps, setFps] = useState<30 | 60>(30);
   const [systemAudio, setSystemAudio] = useState(true);
   const [micAudio, setMicAudio] = useState(false);
@@ -215,6 +217,11 @@ export default function App() {
   const toggleRecordRef = useRef<() => void>(() => {});
 
   useEffect(() => {
+    const hasWailsRuntime =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { runtime?: { EventsOnMultiple?: unknown } }).runtime?.EventsOnMultiple);
+    if (!hasWailsRuntime) return;
+
     const offShot = EventsOn('hotkey:screenshot', () => {
       captureRef.current();
     });
@@ -275,6 +282,7 @@ export default function App() {
       }
       const { actualFormat } = await recorderRef.current.start({
         format: videoFormat,
+        quality: videoQuality,
         fps,
         systemAudio,
         micAudio,
@@ -304,6 +312,7 @@ export default function App() {
       const { actualFormat, width, height } = await recorderRef.current.startPrepared(
         {
           format: videoFormat,
+          quality: videoQuality,
           fps,
           systemAudio,
           micAudio,
@@ -922,6 +931,38 @@ export default function App() {
                           Fallback WebM
                         </span>
                       )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Video Quality */}
+              <div>
+                <label className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
+                  Calidad de nitidez
+                </label>
+                <div className="grid grid-cols-3 gap-2 mt-2">
+                  {(
+                    [
+                      { id: 'standard', label: 'Estandar', sub: '5-8 Mbps' },
+                      { id: 'high', label: 'Alta', sub: '10-14 Mbps' },
+                      { id: 'ultra', label: 'Maxima', sub: '14-20 Mbps' },
+                    ] as const
+                  ).map((q) => (
+                    <button
+                      key={q.id}
+                      disabled={recState !== 'idle'}
+                      onClick={() => setVideoQuality(q.id)}
+                      className={`py-2 px-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer disabled:opacity-50 ${
+                        videoQuality === q.id
+                          ? 'bg-rose-500/20 border-rose-500/60 text-rose-200'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      {q.label}
+                      <span className="block text-[10px] font-normal text-slate-400 mt-0.5">
+                        {q.sub}
+                      </span>
                     </button>
                   ))}
                 </div>

@@ -7,6 +7,7 @@ import {
 import { storage } from '../../wailsjs/go/models';
 
 export type VideoFormat = 'mp4' | 'webm';
+export type VideoQuality = 'standard' | 'high' | 'ultra';
 export type RecorderState = 'idle' | 'selecting' | 'recording' | 'paused' | 'saving';
 
 /** Normalized crop rectangle (0..1 relative to source video dimensions). */
@@ -19,6 +20,7 @@ export interface CropRect {
 
 export interface RecorderOptions {
   format: VideoFormat;
+  quality: VideoQuality;
   fps: 30 | 60;
   systemAudio: boolean;
   micAudio: boolean;
@@ -32,15 +34,21 @@ export interface RecorderCallbacks {
 }
 
 export function pickSupportedMime(format: VideoFormat): { mimeType: string; actualFormat: VideoFormat } {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return { mimeType: '', actualFormat: 'webm' };
+  }
+  // Prefer hardware-accelerated H.264 Main/High Level 4.0/4.2 for smooth 30/60 FPS + crisp text
   const mp4Candidates = [
-    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1.640028,mp4a.40.2',
+    'video/mp4;codecs=avc1.4D4028,mp4a.40.2',
+    'video/mp4;codecs=avc1.64002A,mp4a.40.2',
     'video/mp4;codecs=h264,aac',
     'video/mp4',
   ];
   const webmCandidates = [
-    'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
-    'video/webm;codecs=vp9',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8',
     'video/webm',
   ];
 
@@ -82,6 +90,37 @@ function makeEven(n: number, min = 16): number {
   return clamped % 2 === 0 ? clamped : clamped - 1;
 }
 
+/** Creates an unthrottled Web Worker interval so canvas cropping never drops to 1 FPS in background. */
+function createUnthrottledTicker(intervalMs: number, onTick: () => void): () => void {
+  try {
+    const code = `
+      let id = null;
+      self.onmessage = (e) => {
+        if (e.data.cmd === 'start') {
+          if (id) clearInterval(id);
+          id = setInterval(() => self.postMessage(1), e.data.ms);
+        } else if (e.data.cmd === 'stop') {
+          if (id) clearInterval(id);
+          id = null;
+        }
+      };
+    `;
+    const blob = new Blob([code], { type: 'application/javascript' });
+    const url = URL.createObjectURL(blob);
+    const worker = new Worker(url);
+    worker.onmessage = () => onTick();
+    worker.postMessage({ cmd: 'start', ms: intervalMs });
+    return () => {
+      worker.postMessage({ cmd: 'stop' });
+      worker.terminate();
+      URL.revokeObjectURL(url);
+    };
+  } catch {
+    const id = window.setInterval(onTick, intervalMs);
+    return () => window.clearInterval(id);
+  }
+}
+
 export class ScreenRecorder {
   private mediaRecorder: MediaRecorder | null = null;
   private displayStream: MediaStream | null = null;
@@ -90,7 +129,7 @@ export class ScreenRecorder {
   private cropVideo: HTMLVideoElement | null = null;
   private cropCanvas: HTMLCanvasElement | null = null;
   private cropStream: MediaStream | null = null;
-  private cropTimer: number | null = null;
+  private stopCropTicker: (() => void) | null = null;
   private sessionId: string | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
   private callbacks: RecorderCallbacks;
@@ -125,6 +164,10 @@ export class ScreenRecorder {
 
     const videoTrack = displayStream.getVideoTracks()[0];
     if (videoTrack) {
+      // 'motion' keeps smooth 30/60 FPS instead of dropping framerate like 'detail' does
+      if ('contentHint' in videoTrack) {
+        videoTrack.contentHint = 'motion';
+      }
       videoTrack.onended = () => {
         if (this.state === 'selecting') {
           this.cancelPrepare();
@@ -149,7 +192,13 @@ export class ScreenRecorder {
   /** Direct full-source recording (no region selection step). */
   async start(opts: RecorderOptions): Promise<{ actualFormat: VideoFormat }> {
     await this.prepareSource({ fps: opts.fps, systemAudio: opts.systemAudio });
-    return this.startPrepared(opts, null);
+    try {
+      return await this.startPrepared(opts, null);
+    } catch (err) {
+      this.cleanupStreams();
+      this.setState('idle');
+      throw err;
+    }
   }
 
   /** Step 2: start recording the prepared display stream, optionally cropped to a region. */
@@ -195,10 +244,11 @@ export class ScreenRecorder {
       const canvas = document.createElement('canvas');
       canvas.width = sw;
       canvas.height = sh;
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) {
         throw new Error('No se pudo inicializar el lienzo de recorte');
       }
+      ctx.imageSmoothingEnabled = false;
 
       this.cropVideo = hiddenVideo;
       this.cropCanvas = canvas;
@@ -206,16 +256,21 @@ export class ScreenRecorder {
       // Draw initial frame immediately so stream has valid pixels from t=0
       ctx.drawImage(hiddenVideo, sx, sy, sw, sh, 0, 0, sw, sh);
 
-      const intervalMs = Math.max(15, Math.floor(1000 / opts.fps));
-      this.cropTimer = window.setInterval(() => {
-        if (this.state === 'recording' && hiddenVideo.readyState >= 2) {
-          ctx.drawImage(hiddenVideo, sx, sy, sw, sh, 0, 0, sw, sh);
-        }
-      }, intervalMs);
-
       const cropStream = canvas.captureStream(opts.fps);
       this.cropStream = cropStream;
       videoTracks = cropStream.getVideoTracks();
+      const canvasTrack = videoTracks[0];
+      if (canvasTrack && 'contentHint' in canvasTrack) {
+        canvasTrack.contentHint = 'motion';
+      }
+
+      const intervalMs = Math.max(16, Math.round(1000 / opts.fps));
+      this.stopCropTicker = createUnthrottledTicker(intervalMs, () => {
+        if (this.state === 'recording' && hiddenVideo.readyState >= 2) {
+          ctx.drawImage(hiddenVideo, sx, sy, sw, sh, 0, 0, sw, sh);
+        }
+      });
+
       previewStream = cropStream;
     } else {
       const settings = videoTracks[0]?.getSettings();
@@ -266,14 +321,32 @@ export class ScreenRecorder {
     this.sessionId = session.sessionId;
     this.writeQueue = Promise.resolve();
 
-    const recorderOpts: MediaRecorderOptions = {
-      videoBitsPerSecond: opts.fps === 60 ? 8_000_000 : 5_000_000,
+    const bitrateMap: Record<VideoQuality, { fps30: number; fps60: number }> = {
+      standard: { fps30: 5_000_000, fps60: 8_000_000 },
+      high: { fps30: 10_000_000, fps60: 14_000_000 },
+      ultra: { fps30: 14_000_000, fps60: 20_000_000 },
     };
+    const selectedRates = bitrateMap[opts.quality] || bitrateMap.high;
+
+    const recorderOpts: MediaRecorderOptions = {
+      videoBitsPerSecond: opts.fps === 60 ? selectedRates.fps60 : selectedRates.fps30,
+    };
+    if (audioTracks.length > 0) {
+      recorderOpts.audioBitsPerSecond = 192_000;
+    }
     if (mimeType) {
       recorderOpts.mimeType = mimeType;
     }
 
-    const recorder = new MediaRecorder(combinedStream, recorderOpts);
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(combinedStream, recorderOpts);
+    } catch {
+      // Fallback if specific codec/mimeType is rejected for this stream
+      recorder = new MediaRecorder(combinedStream, {
+        videoBitsPerSecond: recorderOpts.videoBitsPerSecond,
+      });
+    }
     this.mediaRecorder = recorder;
 
     recorder.ondataavailable = (ev: BlobEvent) => {
@@ -314,7 +387,8 @@ export class ScreenRecorder {
     };
 
     this.callbacks.onStreamReady?.(previewStream);
-    recorder.start(1000);
+    // Larger timeslice (2.5s) prevents main-thread IPC stalls every second
+    recorder.start(2500);
     this.setState('recording');
     return { actualFormat, width: outWidth, height: outHeight };
   }
@@ -345,9 +419,9 @@ export class ScreenRecorder {
   }
 
   private cleanupStreams() {
-    if (this.cropTimer !== null) {
-      window.clearInterval(this.cropTimer);
-      this.cropTimer = null;
+    if (this.stopCropTicker) {
+      this.stopCropTicker();
+      this.stopCropTicker = null;
     }
     this.cropStream?.getTracks().forEach((t) => t.stop());
     this.cropStream = null;
