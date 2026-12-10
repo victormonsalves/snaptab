@@ -24,6 +24,8 @@ import {
   Search,
   Sparkles,
   Settings2,
+  ChevronDown,
+  X,
 } from 'lucide-react';
 import {
   GetConfig,
@@ -52,9 +54,9 @@ import {
   isFormatSupported,
 } from './lib/recorder';
 import { RegionSelector } from './components/RegionSelector';
+import { ImageRegionSelector, PixelRegion } from './components/ImageRegionSelector';
 
 type Tab = 'screenshot' | 'record' | 'history';
-type CaptureMode = 'window' | 'fullscreen' | 'region';
 type ImageFormat = 'png' | 'jpg' | 'webp' | 'bmp';
 
 function formatBytes(bytes: number): string {
@@ -78,15 +80,19 @@ export default function App() {
 
   // Config & system state
   const [config, setConfig] = useState<storage.Config | null>(null);
-  const [screenInfo, setScreenInfo] = useState<capture.ScreenInfo | null>(null);
   const [windowsList, setWindowsList] = useState<capture.WindowInfo[]>([]);
   const [windowSearch, setWindowSearch] = useState('');
   const [loadingWindows, setLoadingWindows] = useState(false);
 
-  // Screenshot state
-  const [captureMode, setCaptureMode] = useState<CaptureMode>('window');
-  const [selectedWindowId, setSelectedWindowId] = useState<number>(0);
-  const [region, setRegion] = useState({ x: 0, y: 0, width: 1280, height: 720 });
+  // Minimalist screenshot state
+  const [shotMenuOpen, setShotMenuOpen] = useState(false);
+  const [shotOptionsOpen, setShotOptionsOpen] = useState(false);
+  const [windowPickerOpen, setWindowPickerOpen] = useState(false);
+  const [regionSnapshot, setRegionSnapshot] = useState<{
+    url: string;
+    width: number;
+    height: number;
+  } | null>(null);
   const [imgFormat, setImgFormat] = useState<ImageFormat>('png');
   const [jpgQuality, setJpgQuality] = useState(92);
   const [copyToClipboard, setCopyToClipboard] = useState(true);
@@ -131,9 +137,6 @@ export default function App() {
     try {
       const list = await ListWindows();
       setWindowsList(list || []);
-      if (list && list.length > 0 && !list.some((w) => w.id === selectedWindowId)) {
-        setSelectedWindowId(list[0].id);
-      }
     } catch (err) {
       showToast(`No se pudieron listar ventanas: ${String(err)}`, 'err');
     } finally {
@@ -153,21 +156,12 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [cfg, scr] = await Promise.all([GetConfig(), GetScreenInfo()]);
+        const [cfg] = await Promise.all([GetConfig(), GetScreenInfo()]);
         setConfig(cfg);
-        setScreenInfo(scr);
         setImgFormat((cfg.defaultFormat as ImageFormat) || 'png');
         setVideoFormat(mp4Supported ? 'mp4' : ((cfg.defaultVideoFormat as VideoFormat) || 'webm'));
         setFps(cfg.defaultFps === 60 ? 60 : 30);
         setCopyToClipboard(cfg.copyToClipboard);
-        if (scr && scr.width > 0) {
-          setRegion({
-            x: 0,
-            y: 0,
-            width: Math.min(1280, scr.width),
-            height: Math.min(720, scr.height),
-          });
-        }
       } catch {
         // fallback defaults
       }
@@ -234,21 +228,24 @@ export default function App() {
     };
   }, []);
 
-  const handleCapture = async () => {
+  const runScreenshot = async (opts: {
+    mode: 'window' | 'fullscreen' | 'region';
+    windowId?: number;
+    region?: PixelRegion;
+  }) => {
     if (capturing) return;
-    if (captureMode === 'window' && !selectedWindowId) {
-      showToast('Selecciona una ventana antes de capturar', 'err');
-      return;
-    }
+    setShotMenuOpen(false);
+    setShotOptionsOpen(false);
+    setWindowPickerOpen(false);
     setCapturing(true);
     try {
       const req = new mainModels.ScreenshotRequest({
-        mode: captureMode,
-        windowId: selectedWindowId,
-        x: region.x,
-        y: region.y,
-        width: region.width,
-        height: region.height,
+        mode: opts.mode,
+        windowId: opts.windowId || 0,
+        x: opts.region?.x || 0,
+        y: opts.region?.y || 0,
+        width: opts.region?.width || 0,
+        height: opts.region?.height || 0,
         format: imgFormat,
         quality: jpgQuality,
         copyToClipboard,
@@ -268,7 +265,57 @@ export default function App() {
       setCapturing(false);
     }
   };
-  captureRef.current = handleCapture;
+
+  const handleStartRegionScreenshot = async () => {
+    if (capturing) return;
+    setShotMenuOpen(false);
+    setShotOptionsOpen(false);
+    setWindowPickerOpen(false);
+    setCapturing(true);
+    try {
+      const tempReq = new mainModels.ScreenshotRequest({
+        mode: 'fullscreen',
+        windowId: 0,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        format: 'jpg',
+        quality: 85,
+        copyToClipboard: false,
+        hideApp: true,
+      });
+      const snap = await CaptureScreenshot(tempReq);
+      // Remove temporary preview file immediately; we only keep the final cropped screenshot
+      DeleteMedia(snap.item.path).catch(() => {});
+      setRegionSnapshot({
+        url: snap.previewUrl,
+        width: snap.width,
+        height: snap.height,
+      });
+    } catch (err) {
+      showToast(`No se pudo preparar la seleccion: ${String(err)}`, 'err');
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  const handleConfirmShotRegion = async (rect: PixelRegion) => {
+    setRegionSnapshot(null);
+    await runScreenshot({ mode: 'region', region: rect });
+  };
+
+  const handleOpenWindowPicker = async () => {
+    setShotMenuOpen(false);
+    setShotOptionsOpen(false);
+    setWindowPickerOpen(true);
+    await refreshWindows();
+  };
+
+  captureRef.current = () => {
+    setActiveTab('screenshot');
+    handleStartRegionScreenshot();
+  };
 
   const handleStartRecording = async () => {
     if (!recorderRef.current) return;
@@ -578,242 +625,147 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-hidden flex flex-col">
-        {/* TAB 1: SCREENSHOT */}
+        {/* TAB 1: SCREENSHOT (Minimalist) */}
         {activeTab === 'screenshot' && (
-          <div className="flex-1 grid grid-cols-12 overflow-hidden">
-            {/* Left Controls */}
-            <section className="col-span-5 border-r border-slate-800/80 p-5 flex flex-col gap-4 overflow-y-auto">
-              {/* Capture Mode */}
-              <div>
-                <label className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Origen de captura
-                </label>
-                <div className="grid grid-cols-3 gap-2 mt-2">
-                  {(
-                    [
-                      { id: 'window', label: 'Ventana', icon: AppWindow },
-                      { id: 'fullscreen', label: 'Pantalla', icon: Monitor },
-                      { id: 'region', label: 'Region', icon: Crop },
-                    ] as const
-                  ).map(({ id, label, icon: Icon }) => (
-                    <button
-                      key={id}
-                      onClick={() => setCaptureMode(id)}
-                      className={`py-2.5 px-2 rounded-xl border text-xs font-medium flex flex-col items-center gap-1.5 transition cursor-pointer ${
-                        captureMode === id
-                          ? 'bg-cyan-500/15 border-cyan-500/50 text-cyan-200'
-                          : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
-                      }`}
-                    >
-                      <Icon size={16} />
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+          <div className="flex-1 flex flex-col p-6 gap-4 overflow-hidden relative">
+            {/* Minimalist Floating Action Bar */}
+            {!regionSnapshot && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 relative">
+                  {/* Primary Capture Button with Mode Popover */}
+                  <button
+                    onClick={() => {
+                      setShotOptionsOpen(false);
+                      setShotMenuOpen((v) => !v);
+                    }}
+                    disabled={capturing}
+                    className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-slate-950 font-semibold text-xs flex items-center gap-2 shadow-lg shadow-cyan-500/15 transition cursor-pointer"
+                  >
+                    <Camera size={15} />
+                    {capturing ? 'Capturando...' : 'Capturar'}
+                    <ChevronDown size={14} className={shotMenuOpen ? 'rotate-180 transition' : 'transition'} />
+                  </button>
 
-              {/* Window Picker */}
-              {captureMode === 'window' && (
-                <div className="flex-1 min-h-[180px] flex flex-col">
-                  <div className="flex items-center justify-between mb-2">
-                    <label className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                      Ventanas abiertas ({filteredWindows.length})
-                    </label>
-                    <button
-                      onClick={refreshWindows}
-                      disabled={loadingWindows}
-                      className="text-xs text-cyan-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer"
-                    >
-                      <RefreshCw size={12} className={loadingWindows ? 'animate-spin' : ''} />
-                      Actualizar
-                    </button>
-                  </div>
+                  {shotMenuOpen && (
+                    <div className="absolute left-0 top-11 z-30 w-60 rounded-2xl bg-slate-900/95 border border-slate-800 shadow-2xl p-1.5 backdrop-blur-md">
+                      <button
+                        onClick={handleStartRegionScreenshot}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-slate-800/90 text-left flex items-center gap-3 transition cursor-pointer"
+                      >
+                        <Crop size={15} className="text-cyan-400 shrink-0" />
+                        <div>
+                          <div className="text-xs font-semibold text-white">Elegir region</div>
+                          <div className="text-[11px] text-slate-400">Arrastra el area exacta</div>
+                        </div>
+                      </button>
+                      <button
+                        onClick={handleOpenWindowPicker}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-slate-800/90 text-left flex items-center gap-3 transition cursor-pointer"
+                      >
+                        <AppWindow size={15} className="text-cyan-400 shrink-0" />
+                        <div>
+                          <div className="text-xs font-semibold text-white">Ventana o pestana</div>
+                          <div className="text-[11px] text-slate-400">Elegir entre apps abiertas</div>
+                        </div>
+                      </button>
+                      <button
+                        onClick={() => runScreenshot({ mode: 'fullscreen' })}
+                        className="w-full px-3 py-2.5 rounded-xl hover:bg-slate-800/90 text-left flex items-center gap-3 transition cursor-pointer"
+                      >
+                        <Monitor size={15} className="text-cyan-400 shrink-0" />
+                        <div>
+                          <div className="text-xs font-semibold text-white">Pantalla completa</div>
+                          <div className="text-[11px] text-slate-400">Captura inmediata</div>
+                        </div>
+                      </button>
+                    </div>
+                  )}
 
-                  <div className="relative mb-2">
-                    <Search size={13} className="absolute left-3 top-2.5 text-slate-500" />
-                    <input
-                      type="text"
-                      value={windowSearch}
-                      onChange={(e) => setWindowSearch(e.target.value)}
-                      placeholder="Filtrar pestana o app (Chrome, Edge...)"
-                      className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/60"
-                    />
-                  </div>
-
-                  <div className="flex-1 max-h-56 overflow-y-auto space-y-1.5 pr-1">
-                    {filteredWindows.length === 0 ? (
-                      <div className="text-xs text-slate-500 py-8 text-center border border-dashed border-slate-800 rounded-xl">
-                        No se encontraron ventanas visibles.
-                      </div>
-                    ) : (
-                      filteredWindows.map((w) => {
-                        const selected = w.id === selectedWindowId;
-                        return (
-                          <button
-                            key={w.id}
-                            onClick={() => setSelectedWindowId(w.id)}
-                            className={`w-full text-left px-3 py-2 rounded-xl border transition cursor-pointer ${
-                              selected
-                                ? 'bg-cyan-500/15 border-cyan-500/50'
-                                : 'bg-slate-900/50 border-slate-800/80 hover:border-slate-700'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-medium text-slate-100 truncate">
-                                {w.title}
-                              </span>
-                              {w.isBrowser && (
-                                <span className="shrink-0 inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300">
-                                  <Globe size={10} />
-                                  Navegador
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-slate-400 mt-0.5 flex items-center justify-between">
-                              <span>{w.processName || 'Windows'}</span>
-                              <span>
-                                {w.width}x{w.height}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Region Coordinates */}
-              {captureMode === 'region' && (
-                <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-slate-200">Coordenadas (px)</span>
-                    {screenInfo && (
-                      <span className="text-[11px] text-slate-400">
-                        Pantalla: {screenInfo.width}x{screenInfo.height}
-                      </span>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {(
-                      [
-                        ['x', 'X (Izq)'],
-                        ['y', 'Y (Sup)'],
-                        ['width', 'Ancho'],
-                        ['height', 'Alto'],
-                      ] as const
-                    ).map(([key, label]) => (
-                      <div key={key}>
-                        <label className="text-[11px] text-slate-400">{label}</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={region[key]}
-                          onChange={(e) =>
-                            setRegion((prev) => ({
-                              ...prev,
-                              [key]: Math.max(0, Number(e.target.value) || 0),
-                            }))
-                          }
-                          className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-100 focus:outline-none focus:border-cyan-500/60"
-                        />
-                      </div>
+                  {/* Compact Format Segmented Control */}
+                  <div className="flex items-center bg-slate-900/90 border border-slate-800 rounded-xl p-0.5">
+                    {(['png', 'jpg', 'webp', 'bmp'] as ImageFormat[]).map((fmt) => (
+                      <button
+                        key={fmt}
+                        onClick={() => persistFormat(fmt)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold uppercase transition cursor-pointer ${
+                          imgFormat === fmt
+                            ? 'bg-slate-800 text-cyan-300'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {fmt}
+                      </button>
                     ))}
                   </div>
-                </div>
-              )}
 
-              {/* Output Format */}
-              <div>
-                <label className="text-[11px] uppercase tracking-wider text-slate-400 font-semibold">
-                  Formato de imagen
-                </label>
-                <div className="grid grid-cols-4 gap-2 mt-2">
-                  {(['png', 'jpg', 'webp', 'bmp'] as ImageFormat[]).map((fmt) => (
+                  {/* Minimal Options Popover Trigger */}
+                  <div className="relative">
                     <button
-                      key={fmt}
-                      onClick={() => persistFormat(fmt)}
-                      className={`py-2 rounded-lg text-xs font-bold uppercase border transition cursor-pointer ${
-                        imgFormat === fmt
-                          ? 'bg-cyan-500 text-slate-950 border-cyan-400'
-                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                      onClick={() => {
+                        setShotMenuOpen(false);
+                        setShotOptionsOpen((v) => !v);
+                      }}
+                      className={`p-2 rounded-xl border transition cursor-pointer ${
+                        shotOptionsOpen
+                          ? 'bg-slate-800 border-slate-700 text-cyan-300'
+                          : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200'
                       }`}
+                      title="Opciones de captura"
                     >
-                      {fmt}
+                      <Settings2 size={15} />
                     </button>
-                  ))}
-                </div>
-                {imgFormat === 'jpg' && (
-                  <div className="mt-2.5 flex items-center gap-3">
-                    <span className="text-[11px] text-slate-400">Calidad JPG:</span>
-                    <input
-                      type="range"
-                      min={50}
-                      max={100}
-                      value={jpgQuality}
-                      onChange={(e) => setJpgQuality(Number(e.target.value))}
-                      className="flex-1 accent-cyan-500"
-                    />
-                    <span className="text-xs font-mono text-slate-200 w-9 text-right">
-                      {jpgQuality}%
-                    </span>
+
+                    {shotOptionsOpen && (
+                      <div className="absolute left-0 top-11 z-30 w-64 rounded-2xl bg-slate-900/95 border border-slate-800 shadow-2xl p-3.5 space-y-3 backdrop-blur-md">
+                        {imgFormat === 'jpg' && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-slate-300">Calidad JPG</span>
+                              <span className="font-mono text-cyan-300">{jpgQuality}%</span>
+                            </div>
+                            <input
+                              type="range"
+                              min={50}
+                              max={100}
+                              value={jpgQuality}
+                              onChange={(e) => setJpgQuality(Number(e.target.value))}
+                              className="w-full accent-cyan-500"
+                            />
+                          </div>
+                        )}
+                        <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                          <span>Copiar al portapapeles</span>
+                          <input
+                            type="checkbox"
+                            checked={copyToClipboard}
+                            onChange={(e) => persistClipboardPref(e.target.checked)}
+                            className="accent-cyan-500 w-4 h-4"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+                          <span>Ocultar SnapTab</span>
+                          <input
+                            type="checkbox"
+                            checked={hideOnCapture}
+                            onChange={(e) => setHideOnCapture(e.target.checked)}
+                            className="accent-cyan-500 w-4 h-4"
+                          />
+                        </label>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                </div>
 
-              {/* Toggles */}
-              <div className="space-y-2 pt-1">
-                <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
-                  <span>Copiar automaticamente al portapapeles</span>
-                  <input
-                    type="checkbox"
-                    checked={copyToClipboard}
-                    onChange={(e) => persistClipboardPref(e.target.checked)}
-                    className="accent-cyan-500 w-4 h-4"
-                  />
-                </label>
-                {captureMode !== 'window' && (
-                  <label className="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
-                    <span>Ocultar SnapTab durante la captura</span>
-                    <input
-                      type="checkbox"
-                      checked={hideOnCapture}
-                      onChange={(e) => setHideOnCapture(e.target.checked)}
-                      className="accent-cyan-500 w-4 h-4"
-                    />
-                  </label>
-                )}
-              </div>
-
-              {/* Primary Action */}
-              <button
-                onClick={handleCapture}
-                disabled={capturing}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg shadow-cyan-500/20 transition cursor-pointer"
-              >
-                <Camera size={17} />
-                {capturing ? 'Capturando...' : `Sacar Screenshot (${imgFormat.toUpperCase()})`}
-              </button>
-              <p className="text-[11px] text-center text-slate-500">
-                Atajo global en Windows: <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">Ctrl + Alt + S</kbd>
-              </p>
-            </section>
-
-            {/* Right Preview Panel */}
-            <section className="col-span-7 p-6 flex flex-col bg-slate-950/40 overflow-hidden">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  Vista previa
-                </h2>
-                {lastShot && (
+                {/* Right: Last Shot Quick Actions */}
+                {lastShot ? (
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                    <span className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 font-mono">
                       {lastShot.width}x{lastShot.height} · {lastShot.item.format} ·{' '}
                       {formatBytes(lastShot.item.sizeBytes)}
                     </span>
                     <button
                       onClick={() => handleCopyFile(lastShot.item.path)}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
                     >
                       {copiedPath === lastShot.item.path ? (
                         <Check size={13} className="text-emerald-400" />
@@ -824,34 +776,157 @@ export default function App() {
                     </button>
                     <button
                       onClick={() => RevealInExplorer(lastShot.item.path)}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+                      className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                      title="Ver en carpeta"
                     >
-                      <FolderOpen size={13} />
-                      Ver archivo
+                      <FolderOpen size={14} />
                     </button>
                   </div>
+                ) : (
+                  <span className="text-[11px] text-slate-500">
+                    Atajo: <kbd className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300">Ctrl + Alt + S</kbd>
+                  </span>
                 )}
               </div>
+            )}
 
-              <div className="flex-1 rounded-2xl border border-slate-800 bg-[#05080f] flex items-center justify-center overflow-hidden p-4">
+            {/* Main Minimalist Canvas */}
+            {regionSnapshot ? (
+              <ImageRegionSelector
+                imageUrl={regionSnapshot.url}
+                imgWidth={regionSnapshot.width}
+                imgHeight={regionSnapshot.height}
+                format={imgFormat}
+                onConfirm={handleConfirmShotRegion}
+                onCancel={() => setRegionSnapshot(null)}
+              />
+            ) : (
+              <div
+                onClick={() => {
+                  setShotMenuOpen(false);
+                  setShotOptionsOpen(false);
+                }}
+                className="flex-1 rounded-2xl border border-slate-800/70 bg-[#05080f] flex items-center justify-center overflow-hidden p-5"
+              >
                 {lastShot ? (
                   <img
                     src={lastShot.previewUrl}
                     alt={lastShot.item.name}
-                    className="max-w-full max-h-full object-contain rounded-lg shadow-2xl"
+                    className="max-w-full max-h-full object-contain rounded-xl shadow-2xl"
                   />
                 ) : (
-                  <div className="text-center max-w-xs space-y-2">
-                    <Camera size={36} className="mx-auto text-slate-700" />
-                    <p className="text-sm font-medium text-slate-400">Listo para capturar</p>
-                    <p className="text-xs text-slate-500">
-                      Elegi una ventana de navegador, pantalla completa o region y presiona el boton
-                      de captura o <span className="text-slate-300">Ctrl + Alt + S</span>.
-                    </p>
+                  <div className="text-center space-y-5 max-w-md">
+                    <div className="w-12 h-12 mx-auto rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-cyan-400">
+                      <Camera size={22} />
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-sm font-medium text-slate-200">Nueva captura</p>
+                      <p className="text-xs text-slate-500">
+                        Elegi una opcion o presiona <span className="text-slate-300">Ctrl + Alt + S</span>
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-center gap-2">
+                      <button
+                        onClick={handleStartRegionScreenshot}
+                        disabled={capturing}
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 transition cursor-pointer"
+                      >
+                        <Crop size={14} className="text-cyan-400" />
+                        Region
+                      </button>
+                      <button
+                        onClick={handleOpenWindowPicker}
+                        disabled={capturing}
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 transition cursor-pointer"
+                      >
+                        <AppWindow size={14} className="text-cyan-400" />
+                        Ventana
+                      </button>
+                      <button
+                        onClick={() => runScreenshot({ mode: 'fullscreen' })}
+                        disabled={capturing}
+                        className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-200 flex items-center gap-2 transition cursor-pointer"
+                      >
+                        <Monitor size={14} className="text-cyan-400" />
+                        Pantalla
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
-            </section>
+            )}
+
+            {/* Compact Window Picker Modal */}
+            {windowPickerOpen && (
+              <div className="fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-6">
+                <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[75vh]">
+                  <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">Elegir ventana o pestana</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={refreshWindows}
+                        disabled={loadingWindows}
+                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-cyan-300 cursor-pointer"
+                        title="Actualizar lista"
+                      >
+                        <RefreshCw size={13} className={loadingWindows ? 'animate-spin' : ''} />
+                      </button>
+                      <button
+                        onClick={() => setWindowPickerOpen(false)}
+                        className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-3 border-b border-slate-800/80">
+                    <div className="relative">
+                      <Search size={13} className="absolute left-3 top-2.5 text-slate-500" />
+                      <input
+                        autoFocus
+                        type="text"
+                        value={windowSearch}
+                        onChange={(e) => setWindowSearch(e.target.value)}
+                        placeholder="Buscar ventana (Chrome, Edge, VS Code...)"
+                        className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500/60"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="p-2 overflow-y-auto space-y-1">
+                    {filteredWindows.length === 0 ? (
+                      <div className="text-xs text-slate-500 py-8 text-center">
+                        No se encontraron ventanas abiertas.
+                      </div>
+                    ) : (
+                      filteredWindows.map((w) => (
+                        <button
+                          key={w.id}
+                          onClick={() => runScreenshot({ mode: 'window', windowId: w.id })}
+                          className="w-full text-left px-3 py-2.5 rounded-xl hover:bg-slate-800/90 transition cursor-pointer flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-slate-100 truncate">
+                              {w.title}
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {w.processName || 'Windows'} · {w.width}x{w.height}
+                            </div>
+                          </div>
+                          {w.isBrowser && (
+                            <span className="shrink-0 inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300">
+                              <Globe size={10} />
+                              Navegador
+                            </span>
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
