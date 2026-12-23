@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/HugoSmits86/nativewebp v1.3.0
 	github.com/google/uuid v1.6.0
-	github.com/wailsapp/wails/v2 v2.17.2
+	github.com/wailsapp/wails/v2 v2.17.4
 	golang.org/x/image v0.49.0
 	golang.org/x/sys v0.51.0
 )
